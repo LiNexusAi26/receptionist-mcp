@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "receptionist-mcp"
+version = "0.1.0"
+description = "MCP server that gives AI voice agents receptionist skills for service businesses: scheduling, caller lookup, messages, and human handoff."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [{ name = "Khali Jenkins" }]
+keywords = ["mcp", "model-context-protocol", "voice-ai", "ai-agents", "receptionist", "pipecat"]
+dependencies = ["mcp>=2.3"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "anyio>=4"]
+
+[project.scripts]
+receptionist-mcp = "receptionist_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/receptionist_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

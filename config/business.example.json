@@ -1,0 +1,30 @@
+{
+  "name": "Peachtree Comfort HVAC",
+  "timezone": "America/New_York",
+  "phone": "+14045550100",
+  "address": "1200 Example St NW, Atlanta, GA 30318",
+  "service_area": "Metro Atlanta (inside I-285 and north to Alpharetta)",
+  "escalation_number": "+14045550199",
+  "slot_minutes": 30,
+  "min_notice_minutes": 120,
+  "booking_horizon_days": 30,
+  "hours": {
+    "mon": ["08:00", "18:00"],
+    "tue": ["08:00", "18:00"],
+    "wed": ["08:00", "18:00"],
+    "thu": ["08:00", "18:00"],
+    "fri": ["08:00", "17:00"],
+    "sat": ["09:00", "13:00"],
+    "sun": null
+  },
+  "services": [
+    {"id": "diagnostic", "name": "AC / heating diagnostic visit", "duration_minutes": 60, "price": "$89 (waived if repaired)"},
+    {"id": "tuneup", "name": "Seasonal tune-up", "duration_minutes": 90, "price": "$129"},
+    {"id": "install_estimate", "name": "New system install estimate", "duration_minutes": 60, "price": "Free"}
+  ],
+  "faq": [
+    {"q": "Do you offer emergency service?", "a": "Yes. No-heat and no-cool emergencies are routed to the on-call technician 24/7."},
+    {"q": "Do you offer financing?", "a": "Yes, financing is available on new system installs with approved credit."},
+    {"q": "Are you licensed and insured?", "a": "Yes, fully licensed and insured in the state of Georgia."}
+  ]
+}
