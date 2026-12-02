@@ -22,6 +22,9 @@ receptionist-mcp = "receptionist_mcp.server:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/receptionist_mcp"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"config/business.example.json" = "receptionist_mcp/business.example.json"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

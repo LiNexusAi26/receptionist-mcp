@@ -42,3 +42,16 @@ jobs:
           psql -v ON_ERROR_STOP=1 -f supabase/migrations/0001_receptionist.sql
       - name: Verify constraints
         run: psql -v ON_ERROR_STOP=1 -f supabase/tests/constraints.sql
+
+  packaged-install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install .
+      - name: Default config ships inside the wheel
+        working-directory: /tmp
+        run: |
+          python -c "from receptionist_mcp.server import DEFAULT_CONFIG; assert DEFAULT_CONFIG.exists(), DEFAULT_CONFIG; print(DEFAULT_CONFIG)"

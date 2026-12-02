@@ -53,7 +53,9 @@ def caller_facing_errors(fn: F) -> F:
 
 Urgency = Literal["low", "normal", "high", "emergency"]
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "business.example.json"
+# Bundled in the wheel for pip installs; falls back to the repo copy for source checkouts.
+_PKG_CONFIG = Path(__file__).resolve().parent / "business.example.json"
+DEFAULT_CONFIG = _PKG_CONFIG if _PKG_CONFIG.exists() else Path(__file__).resolve().parents[2] / "config" / "business.example.json"
 
 
 def receptionist_instructions(cfg: BusinessConfig) -> str:
