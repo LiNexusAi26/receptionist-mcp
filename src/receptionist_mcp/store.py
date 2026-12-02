@@ -1,53 +1,21 @@
-"""Receptionist domain logic on top of SQLite.
+"""Receptionist domain logic: the rules for booking, independent of storage.
 
 Everything a voice agent needs to do mid-call: find open slots, book / move / cancel
 appointments, recognize returning callers, take messages, and log human handoffs.
-Kept free of MCP so it can be unit-tested directly and swapped for another backend
-(e.g. Supabase/Postgres) behind the same interface.
+Persistence is delegated to a Repository (SQLite locally, Supabase in production),
+and nothing here imports MCP, so it is unit-tested directly.
 """
 
 from __future__ import annotations
 
 import re
-import sqlite3
 import uuid
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from .config import WEEKDAYS, BusinessConfig, ReceptionistError
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS callers (
-    phone       TEXT PRIMARY KEY,
-    name        TEXT,
-    email       TEXT,
-    notes       TEXT,
-    created_at  TEXT NOT NULL,
-    last_seen   TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS appointments (
-    id          TEXT PRIMARY KEY,
-    phone       TEXT NOT NULL REFERENCES callers(phone),
-    service_id  TEXT NOT NULL,
-    starts_at   TEXT NOT NULL,   -- UTC ISO-8601
-    ends_at     TEXT NOT NULL,   -- UTC ISO-8601
-    status      TEXT NOT NULL CHECK (status IN ('booked', 'cancelled')),
-    notes       TEXT,
-    created_at  TEXT NOT NULL,
-    updated_at  TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_appt_time ON appointments(status, starts_at);
-CREATE TABLE IF NOT EXISTS messages (
-    id          TEXT PRIMARY KEY,
-    phone       TEXT NOT NULL,
-    name        TEXT,
-    reason      TEXT NOT NULL,
-    urgency     TEXT NOT NULL CHECK (urgency IN ('low', 'normal', 'high', 'emergency')),
-    kind        TEXT NOT NULL CHECK (kind IN ('message', 'escalation')),
-    created_at  TEXT NOT NULL
-);
-"""
+from .repository import Repository, Row, SlotTakenError, SQLiteRepository
 
 URGENCIES = ("low", "normal", "high", "emergency")
 
@@ -66,18 +34,22 @@ def _utc_iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
+def _parse_utc(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
 class ReceptionistStore:
     def __init__(
         self,
         config: BusinessConfig,
-        db_path: str | Path = ":memory:",
+        backend: Repository | str | Path = ":memory:",
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self.config = config
+        self.repo: Repository = (
+            SQLiteRepository(backend) if isinstance(backend, (str, Path)) else backend
+        )
         self._now = now or (lambda: datetime.now(timezone.utc))
-        self.db = sqlite3.connect(str(db_path), check_same_thread=False)
-        self.db.row_factory = sqlite3.Row
-        self.db.executescript(SCHEMA)
 
     # ---------- time helpers ----------
 
@@ -94,20 +66,13 @@ class ReceptionistStore:
             dt = dt.replace(tzinfo=self.config.tz)
         return dt.astimezone(self.config.tz)
 
-    def _fmt(self, dt_utc_iso: str) -> str:
-        return datetime.fromisoformat(dt_utc_iso).astimezone(self.config.tz).isoformat(timespec="minutes")
+    def _fmt(self, utc_iso: str) -> str:
+        return _parse_utc(utc_iso).astimezone(self.config.tz).isoformat(timespec="minutes")
 
     # ---------- availability ----------
 
-    def _busy(self, start: datetime, end: datetime, exclude_id: str | None = None) -> bool:
-        row = self.db.execute(
-            "SELECT 1 FROM appointments WHERE status='booked' AND starts_at < ? AND ends_at > ?"
-            " AND id IS NOT ? LIMIT 1",
-            (_utc_iso(end), _utc_iso(start), exclude_id),
-        ).fetchone()
-        return row is not None
-
-    def _validate_slot(self, start: datetime, duration: int, exclude_id: str | None = None) -> datetime:
+    def _check_rules(self, start: datetime, duration: int) -> datetime:
+        """Business-rule checks that don't need the database. Returns the end time."""
         cfg = self.config
         end = start + timedelta(minutes=duration)
         hours = cfg.hours[WEEKDAYS[start.weekday()]]
@@ -124,8 +89,6 @@ class ReceptionistStore:
             raise ReceptionistError(f"Appointments need at least {cfg.min_notice_minutes} minutes' notice")
         if start.date() > now.date() + timedelta(days=cfg.booking_horizon_days):
             raise ReceptionistError(f"Bookings are only open {cfg.booking_horizon_days} days ahead")
-        if self._busy(start, end, exclude_id):
-            raise ReceptionistError("That slot was just taken. Check availability again.")
         return end
 
     def available_slots(self, day: str, service_id: str, limit: int = 12) -> list[str]:
@@ -138,17 +101,24 @@ class ReceptionistStore:
         hours = cfg.hours[WEEKDAYS[d.weekday()]]
         if hours is None:
             return []
-        cursor = datetime.combine(d, hours[0], tzinfo=cfg.tz)
+        open_at = datetime.combine(d, hours[0], tzinfo=cfg.tz)
         close_at = datetime.combine(d, hours[1], tzinfo=cfg.tz)
+        # One query per day, not per slot: matters when the backend is a network hop.
+        busy = [
+            (_parse_utc(b["starts_at"]), _parse_utc(b["ends_at"]))
+            for b in self.repo.booked_between(_utc_iso(open_at), _utc_iso(close_at))
+        ]
+        duration = timedelta(minutes=service.duration_minutes)
         slots: list[str] = []
-        step = timedelta(minutes=cfg.slot_minutes)
-        while cursor + timedelta(minutes=service.duration_minutes) <= close_at and len(slots) < limit:
+        cursor = open_at
+        while cursor + duration <= close_at and len(slots) < limit:
             try:
-                self._validate_slot(cursor, service.duration_minutes)
-                slots.append(cursor.isoformat(timespec="minutes"))
+                end = self._check_rules(cursor, service.duration_minutes)
+                if not any(s < end and e > cursor for s, e in busy):
+                    slots.append(cursor.isoformat(timespec="minutes"))
             except ReceptionistError:
                 pass
-            cursor += step
+            cursor += timedelta(minutes=cfg.slot_minutes)
         return slots
 
     def next_available(self, service_id: str, days: int = 7, limit: int = 5) -> list[str]:
@@ -164,48 +134,28 @@ class ReceptionistStore:
 
     def upsert_caller(self, phone: str, name: str | None = None, email: str | None = None,
                       notes: str | None = None) -> dict:
-        with self.db:
-            phone = self._upsert_caller_row(phone, name, email, notes)
-        return self.lookup_caller(phone)
-
-    def _upsert_caller_row(self, phone: str, name: str | None, email: str | None, notes: str | None) -> str:
-        """Insert/update a caller without committing, so it can join a larger transaction."""
         phone = normalize_phone(phone)
-        ts = _utc_iso(self.now())
-        self.db.execute(
-            """INSERT INTO callers (phone, name, email, notes, created_at, last_seen)
-               VALUES (?, ?, ?, ?, ?, ?)
-               ON CONFLICT(phone) DO UPDATE SET
-                 name = COALESCE(excluded.name, callers.name),
-                 email = COALESCE(excluded.email, callers.email),
-                 notes = COALESCE(excluded.notes, callers.notes),
-                 last_seen = excluded.last_seen""",
-            (phone, name, email, notes, ts, ts),
-        )
-        return phone
+        self.repo.upsert_caller(phone, _utc_iso(self.now()), name, email, notes)
+        return self.lookup_caller(phone)
 
     def lookup_caller(self, phone: str) -> dict:
         phone = normalize_phone(phone)
-        row = self.db.execute("SELECT * FROM callers WHERE phone=?", (phone,)).fetchone()
+        row = self.repo.get_caller(phone)
         if row is None:
             return {"known_caller": False, "phone": phone}
-        upcoming = self.db.execute(
-            "SELECT * FROM appointments WHERE phone=? AND status='booked' AND starts_at >= ?"
-            " ORDER BY starts_at",
-            (phone, _utc_iso(self.now())),
-        ).fetchall()
+        upcoming = self.repo.upcoming_appointments(phone, _utc_iso(self.now()))
         return {
             "known_caller": True,
             "phone": phone,
-            "name": row["name"],
-            "email": row["email"],
-            "notes": row["notes"],
+            "name": row.get("name"),
+            "email": row.get("email"),
+            "notes": row.get("notes"),
             "upcoming_appointments": [self._appt_dict(a) for a in upcoming],
         }
 
     # ---------- appointments ----------
 
-    def _appt_dict(self, row: sqlite3.Row) -> dict:
+    def _appt_dict(self, row: Row) -> dict:
         svc = self.config.services.get(row["service_id"])
         return {
             "appointment_id": row["id"],
@@ -214,11 +164,11 @@ class ReceptionistStore:
             "starts_at": self._fmt(row["starts_at"]),
             "ends_at": self._fmt(row["ends_at"]),
             "status": row["status"],
-            "notes": row["notes"],
+            "notes": row.get("notes"),
         }
 
-    def _get_appt(self, appointment_id: str) -> sqlite3.Row:
-        row = self.db.execute("SELECT * FROM appointments WHERE id=?", (appointment_id,)).fetchone()
+    def _get_appt(self, appointment_id: str) -> Row:
+        row = self.repo.get_appointment(appointment_id)
         if row is None:
             raise ReceptionistError(f"No appointment with id '{appointment_id}'")
         return row
@@ -226,15 +176,16 @@ class ReceptionistStore:
     def book(self, phone: str, name: str, service_id: str, starts_at: str, notes: str | None = None) -> dict:
         service = self.config.service(service_id)
         start = self._parse_local(starts_at)
-        with self.db:  # one transaction: check + insert
-            end = self._validate_slot(start, service.duration_minutes)
-            caller_phone = self._upsert_caller_row(phone, name, None, None)
-            appt_id = "apt_" + uuid.uuid4().hex[:10]
-            ts = _utc_iso(self.now())
-            self.db.execute(
-                "INSERT INTO appointments VALUES (?, ?, ?, ?, ?, 'booked', ?, ?, ?)",
-                (appt_id, caller_phone, service_id, _utc_iso(start), _utc_iso(end), notes, ts, ts),
-            )
+        end = self._check_rules(start, service.duration_minutes)
+        phone = normalize_phone(phone)
+        ts = _utc_iso(self.now())
+        self.repo.upsert_caller(phone, ts, name=name)
+        appt_id = "apt_" + uuid.uuid4().hex[:10]
+        self.repo.insert_appointment({  # raises SlotTakenError atomically on overlap
+            "id": appt_id, "phone": phone, "service_id": service_id,
+            "starts_at": _utc_iso(start), "ends_at": _utc_iso(end), "status": "booked",
+            "notes": notes, "created_at": ts, "updated_at": ts,
+        })
         return {"confirmed": True, **self._appt_dict(self._get_appt(appt_id))}
 
     def reschedule(self, appointment_id: str, new_starts_at: str) -> dict:
@@ -243,24 +194,16 @@ class ReceptionistStore:
             raise ReceptionistError("That appointment is cancelled. Book a new one instead.")
         service = self.config.service(row["service_id"])
         start = self._parse_local(new_starts_at)
-        with self.db:
-            end = self._validate_slot(start, service.duration_minutes, exclude_id=appointment_id)
-            self.db.execute(
-                "UPDATE appointments SET starts_at=?, ends_at=?, updated_at=? WHERE id=?",
-                (_utc_iso(start), _utc_iso(end), _utc_iso(self.now()), appointment_id),
-            )
+        end = self._check_rules(start, service.duration_minutes)
+        self.repo.move_appointment(appointment_id, _utc_iso(start), _utc_iso(end), _utc_iso(self.now()))
         return {"rescheduled": True, **self._appt_dict(self._get_appt(appointment_id))}
 
     def cancel(self, appointment_id: str, reason: str | None = None) -> dict:
         row = self._get_appt(appointment_id)
         if row["status"] == "cancelled":
             return {"cancelled": True, "already_cancelled": True, **self._appt_dict(row)}
-        notes = "; ".join(filter(None, [row["notes"], f"Cancelled: {reason}" if reason else None]))
-        with self.db:
-            self.db.execute(
-                "UPDATE appointments SET status='cancelled', notes=?, updated_at=? WHERE id=?",
-                (notes or None, _utc_iso(self.now()), appointment_id),
-            )
+        notes = "; ".join(filter(None, [row.get("notes"), f"Cancelled: {reason}" if reason else None]))
+        self.repo.cancel_appointment(appointment_id, notes or None, _utc_iso(self.now()))
         return {"cancelled": True, **self._appt_dict(self._get_appt(appointment_id))}
 
     # ---------- messages & escalation ----------
@@ -272,11 +215,10 @@ class ReceptionistStore:
             raise ReceptionistError("reason is required")
         phone = normalize_phone(phone)
         msg_id = ("msg_" if kind == "message" else "esc_") + uuid.uuid4().hex[:10]
-        with self.db:
-            self.db.execute(
-                "INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (msg_id, phone, name, reason.strip(), urgency, kind, _utc_iso(self.now())),
-            )
+        self.repo.insert_message({
+            "id": msg_id, "phone": phone, "name": name, "reason": reason.strip(),
+            "urgency": urgency, "kind": kind, "created_at": _utc_iso(self.now()),
+        })
         return {"id": msg_id, "phone": phone, "urgency": urgency}
 
     def take_message(self, phone: str, reason: str, urgency: str = "normal", name: str | None = None) -> dict:
@@ -296,7 +238,7 @@ class ReceptionistStore:
         }
 
     def recent_messages(self, limit: int = 20) -> list[dict]:
-        rows = self.db.execute(
-            "SELECT * FROM messages ORDER BY created_at DESC LIMIT ?", (limit,)
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return self.repo.recent_messages(limit)
+
+
+__all__ = ["ReceptionistStore", "SlotTakenError", "normalize_phone"]

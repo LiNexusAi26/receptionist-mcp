@@ -8,7 +8,7 @@ It's extracted from a production voice receptionist I built for local service bu
 Caller ──► Phone / SIP ──► Voice pipeline (STT → LLM → TTS)
                                   │  MCP (stdio or streamable HTTP)
                                   ▼
-                          receptionist-mcp ──► SQLite (Supabase/Postgres-ready schema)
+                          receptionist-mcp ──► SQLite (local) or Supabase/Postgres (production)
 ```
 
 ## Tools
@@ -33,7 +33,9 @@ It also exposes resources (`business://info`, `business://messages`) and a promp
 - **Voice-friendly I/O.** Phone numbers are accepted in any format and normalized to E.164 so caller-ID lookups match. Times are returned in business-local ISO-8601 so the model can speak them naturally.
 - **Tool annotations** (`readOnlyHint`, `destructiveHint`) let harnesses auto-approve lookups and require confirmation for cancellations.
 - **Escalation number stays private.** `get_business_info` never reveals the internal transfer line. Only `escalate_to_human` returns it, to the pipeline.
-- **Domain logic is separate from MCP.** `store.py` has no MCP imports, so it can be unit tested on its own and swapped for a Postgres/Supabase backend behind the same interface.
+- **Rules, storage, and protocol are separate layers.** `store.py` holds the booking rules and has no MCP or database imports. Storage sits behind a small `Repository` protocol, with SQLite for local use and Supabase for production. Every rule test runs against both backends.
+- **Double-booking is impossible at the database level.** On Postgres, a `tstzrange` exclusion constraint rejects overlapping bookings even across several server processes or other apps writing to the same tables. The server maps that error (SQLSTATE 23P01) to the same "slot was just taken" message. CI applies the migration to a real Postgres 16 and verifies the constraints.
+- **Availability costs one query per day, not one per slot.** That matters when the backend is a network hop away mid-call.
 
 ## Quick start
 
@@ -42,7 +44,7 @@ git clone https://github.com/Linexusai26/receptionist-mcp
 cd receptionist-mcp
 pip install -e ".[dev]"
 
-pytest                          # unit + in-memory MCP client tests
+pytest                          # rules x both backends + in-memory MCP client tests
 python examples/demo_call.py    # simulated inbound call over stdio
 ```
 
@@ -52,6 +54,19 @@ Run the server:
 receptionist-mcp --config config/business.example.json --db receptionist.db            # stdio
 receptionist-mcp --transport streamable-http --host 0.0.0.0 --port 8000               # HTTP
 ```
+
+### Supabase backend
+
+1. Apply the schema: `supabase db push`, or paste `supabase/migrations/0001_receptionist.sql` into the SQL editor. It enables RLS with no policies, so only the service-role key can touch caller data.
+2. Run against it:
+
+```bash
+export SUPABASE_URL=https://<project>.supabase.co
+export SUPABASE_SERVICE_ROLE_KEY=...   # server-side only, never ship to a browser
+receptionist-mcp --backend supabase
+```
+
+The Supabase client uses only the Python standard library (PostgREST over HTTPS), so there are no extra dependencies.
 
 ### Use with Claude Desktop / Claude Code
 
@@ -104,7 +119,6 @@ escalate_to_human(urgency="emergency") → transfer_to: +14045550199
 
 ## Roadmap
 
-- Supabase/Postgres backend (same schema)
 - Google Calendar sync for technician schedules
 - SMS confirmations via Twilio
 - Multi-location / multi-technician routing

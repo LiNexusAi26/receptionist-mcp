@@ -19,3 +19,26 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: pytest -q
       - run: python examples/demo_call.py
+
+  postgres-schema:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply migration (twice, to prove it is re-runnable)
+        run: |
+          psql -v ON_ERROR_STOP=1 -f supabase/migrations/0001_receptionist.sql
+          psql -v ON_ERROR_STOP=1 -f supabase/migrations/0001_receptionist.sql
+      - name: Verify constraints
+        run: psql -v ON_ERROR_STOP=1 -f supabase/tests/constraints.sql

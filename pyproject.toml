@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "receptionist-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server that gives AI voice agents receptionist skills for service businesses: scheduling, caller lookup, messages, and human handoff."
 readme = "README.md"
 license = "MIT"

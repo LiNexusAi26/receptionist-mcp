@@ -3,6 +3,7 @@
 Run over stdio (Claude Desktop, Claude Code, Pipecat MCP client) or streamable HTTP:
 
     receptionist-mcp --config config/business.example.json --db receptionist.db
+    receptionist-mcp --backend supabase      # reads SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY
     receptionist-mcp --transport streamable-http --port 8000
 """
 
@@ -21,7 +22,9 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from .config import BusinessConfig, ReceptionistError, load_config
+from .repository import SQLiteRepository
 from .store import ReceptionistStore
+from .supabase_repo import SupabaseRepository
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITES = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
@@ -68,7 +71,7 @@ def create_server(config: BusinessConfig, store: ReceptionistStore) -> MCPServer
     mcp = MCPServer(
         name="receptionist-mcp",
         title=f"{config.name} Receptionist",
-        version="0.1.0",
+        version="0.2.0",
         instructions=receptionist_instructions(config),
     )
 
@@ -203,14 +206,18 @@ def create_server(config: BusinessConfig, store: ReceptionistStore) -> MCPServer
 def main() -> None:
     parser = argparse.ArgumentParser(description="Receptionist MCP server")
     parser.add_argument("--config", default=os.getenv("RECEPTIONIST_CONFIG", str(DEFAULT_CONFIG)))
-    parser.add_argument("--db", default=os.getenv("RECEPTIONIST_DB", "receptionist.db"))
+    parser.add_argument("--backend", choices=["sqlite", "supabase"],
+                        default=os.getenv("RECEPTIONIST_BACKEND", "sqlite"))
+    parser.add_argument("--db", default=os.getenv("RECEPTIONIST_DB", "receptionist.db"),
+                        help="SQLite file (sqlite backend only)")
     parser.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
 
     config = load_config(args.config)
-    store = ReceptionistStore(config, args.db)
+    repo = SupabaseRepository.from_env() if args.backend == "supabase" else SQLiteRepository(args.db)
+    store = ReceptionistStore(config, repo)
     server = create_server(config, store)
     if args.transport == "stdio":
         server.run("stdio")

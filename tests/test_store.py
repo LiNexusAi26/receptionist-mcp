@@ -4,7 +4,9 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from receptionist_mcp import ReceptionistStore, load_config, normalize_phone
+from receptionist_mcp import ReceptionistStore, SQLiteRepository, SupabaseRepository, load_config, normalize_phone
+
+from .fake_postgrest import FakePostgREST
 
 CONFIG = Path(__file__).resolve().parents[1] / "config" / "business.example.json"
 TZ = ZoneInfo("America/New_York")
@@ -12,9 +14,14 @@ TZ = ZoneInfo("America/New_York")
 NOW = datetime(2026, 12, 7, 7, 0, tzinfo=TZ)
 
 
-@pytest.fixture
-def store():
-    return ReceptionistStore(load_config(CONFIG), ":memory:", now=lambda: NOW)
+@pytest.fixture(params=["sqlite", "supabase"])
+def store(request):
+    """Every rule is tested against both backends."""
+    if request.param == "sqlite":
+        repo = SQLiteRepository(":memory:")
+    else:
+        repo = SupabaseRepository("https://test.supabase.co", "key", transport=FakePostgREST())
+    return ReceptionistStore(load_config(CONFIG), repo, now=lambda: NOW)
 
 
 def test_normalize_phone():
