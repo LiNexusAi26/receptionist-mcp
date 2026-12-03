@@ -2,6 +2,10 @@
 
 An [MCP](https://modelcontextprotocol.io) server that gives AI voice agents the skills of a front-desk receptionist for service businesses (HVAC, plumbing, restaurants, clinics): scheduling, caller recognition, callback messages, and handoff to a human.
 
+![What it does](docs/explainer.gif)
+
+*Animated overview of what it does. Full-resolution video: [docs/explainer.mp4](docs/explainer.mp4)*
+
 It's extracted from a production voice receptionist I built for local service businesses (Pipecat + Whisper + n8n + Chatwoot + Supabase). Putting the business logic behind MCP means the same tools work with any agent harness, whether that's a Pipecat voice pipeline, Claude Desktop, Claude Code, or a custom agent loop, without rewriting integrations for each one.
 
 ```
